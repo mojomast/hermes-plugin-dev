@@ -1,4 +1,4 @@
-"""Fake-host tests for hermes-plugin-dev. No Hermes, no network."""
+"""Offline tests for hermes-plugin-dev with the Hermes SDK test host."""
 from __future__ import annotations
 
 import importlib.util
@@ -11,38 +11,36 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 
 
-class FakeCtx:
-    def __init__(self):
-        self.tools, self.skills, self.cli_commands = {}, {}, []
+class LoadedPlugin:
+    """Expose SDK declarations to the tests while invoking tools through TestHost."""
 
-    def register_tool(self, name, toolset, schema, handler, check_fn=None, requires_env=None,
-                      is_async=False, description="", emoji="", override=False):
-        assert name not in self.tools
-        def decoded(args):
-            result = handler(args)
-            assert isinstance(result, str)
-            return json.loads(result)
-        self.tools[name] = (schema, decoded)
-
-    def register_skill(self, name, path, description="", frontmatter=None):
-        assert Path(path).is_file()
-        self.skills[name] = path
-
-    def register_cli_command(self, name, help, setup_fn, handler_fn=None, description=""):
-        self.cli_commands.append({
-            "name": name, "help": help, "setup_fn": setup_fn,
-            "handler_fn": handler_fn, "description": description,
-        })
+    def __init__(self, module):
+        self.module = module
+        self.tools = {}
+        for item in module.plugin.tools:
+            def decoded(args, name=item.name):
+                from hermes_sdk.testing import TestHost
+                with TestHost(module.plugin) as host:
+                    result = host.call_tool(name, args)
+                assert isinstance(result, str)
+                return json.loads(result)
+            self.tools[item.name] = (item.schema, decoded)
+        self.skills = {}
+        for item in module.plugin.extensions:
+            if hasattr(item, "path"):
+                assert (ROOT / item.path).is_file()
+                self.skills[item.name] = ROOT / item.path
 
 
 def load():
-    spec = importlib.util.spec_from_file_location("hpd_plugin_under_test", ROOT / "__init__.py")
+    spec = importlib.util.spec_from_file_location(
+        "hpd_plugin_under_test", ROOT / "__init__.py", submodule_search_locations=[str(ROOT)]
+    )
     mod = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = mod
     spec.loader.exec_module(mod)
-    ctx = FakeCtx()
-    mod.register(ctx)
-    return ctx
+    assert not hasattr(mod, "register")
+    return LoadedPlugin(mod)
 
 
 def test_registrations_match_manifest():
@@ -177,11 +175,11 @@ def test_manifest_unknown_field_and_bad_capability(tmp_path):
     mf = p / "plugin.yaml"
     mf.write_text(mf.read_text().replace(
         "provides_hooks: []",
-        "provides_hooks: []\nprovides_middleware: []\ncapabilities: [tools.override, typo.thing]"),
+        "provides_hooks: []\nunknown_example_field: []\ncapabilities: [tools.override, typo.thing]"),
         encoding="utf-8")
     out = ctx.tools["hpd_check"][1]({"path": str(p)})
     warnings = out["manifest"]["warnings"]
-    assert any("provides_middleware" in w and "catalog" in w for w in warnings)
+    assert any("unknown_example_field" in w for w in warnings)
     assert any("typo.thing" in w for w in warnings)
 
 
@@ -193,8 +191,20 @@ def test_private_imports_result_shape():
     assert set(res) >= {"checked", "warnings"}
 
 
-def test_registers_hpd_cli():
+def test_registers_hpd_cli(tmp_path):
+    from hermes_sdk import CliContext
+    from hermes_sdk.testing import FakeServices, TestHost
+
     ctx = load()
-    assert [c["name"] for c in ctx.cli_commands] == ["hpd"]
-    assert callable(ctx.cli_commands[0]["setup_fn"])
-    assert callable(ctx.cli_commands[0]["handler_fn"])
+    cli = [item for item in ctx.module.plugin.extensions if getattr(item, "name", "") == "hpd check"]
+    assert len(cli) == 1
+    target = tmp_path / "generated"
+    assert ctx.tools["hpd_scaffold"][1]({"target_dir": str(target), "name": "generated"})["ok"]
+    services = FakeServices()
+    with TestHost(ctx.module.plugin, services=services):
+        result = ctx.module.hpd_cli(
+            CliContext("hermes-plugin-dev", services.to_services()),
+            {"path": str(target), "catalog": "", "execute": True},
+        )
+    assert result.status == 0, result.text
+    assert json.loads(result.text)["schemas_executed"]["tools"] == ["generated"]

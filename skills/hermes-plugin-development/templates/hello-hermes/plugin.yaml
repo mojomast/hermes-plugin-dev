@@ -1,4 +1,4 @@
-# Native Hermes plugin manifest. Quote version. Keep provides_* identical to what register() does.
+# Native Hermes plugin manifest. Quote version. Keep provides_* identical to the exported SDK plugin declares.
 manifest_version: 2
 api_version: 1
 name: hello-hermes
@@ -9,7 +9,7 @@ description: >-
 author: your-github-login
 license: MIT
 homepage: https://github.com/your-github-login/hello-hermes
-requires_hermes: ">=0.21.6"
+requires_hermes: ">=1.1.0"
 provides_tools:
   - hello_hermes
 provides_hooks: []

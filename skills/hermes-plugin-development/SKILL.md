@@ -8,6 +8,24 @@ description: >-
   Hermes plugin.
 license: MIT
 ---
+
+# Python SDK requirement
+
+Use hermes_sdk for new Python plugins. From January 31, 2027, the Hermes plugin
+catalog rejects Python plugins that do not use it, for new submissions and updates.
+Export plugin = Plugin() from __init__.py, use decorators such as @plugin.tool,
+and remove any legacy register(ctx). Set requires_hermes to ">=1.1.0".
+Import Hermes only through hermes_sdk and its public submodules. Use
+ctx.services.secrets.get for secrets and ctx.services.data_dir for persistent
+files; check ctx.services.legacy_data_dir before moving existing state.
+
+Run hermes plugins manifest . to update the manifest, then
+hermes plugins manifest . --check,
+hermes plugins validate . --require-sdk --install-deps, and
+hermes plugins doctor . --ci. Test with hermes_sdk.testing.TestHost.
+The older register(ctx) instructions below apply only to legacy plugins.
+
+
 # Hermes plugin development
 
 Field guide distilled from shipping several community Hermes plugins (map/OSINT
