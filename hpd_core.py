@@ -31,7 +31,7 @@ KNOWN_MANIFEST_FIELDS = {
     "pip_dependencies", "provides_browser_providers", "provides_web_providers",
     "manifest_version", "api_version", "requires_plugins", "python_dependencies", "config_schema",
     "license", "homepage", "tags", "capabilities", "emits", "listens", "hermes", "depends",
-    "requires_hermes", "python_runtime", "provides_locales", "requires_auth", "oauth", "config_keys",
+    "provides_middleware", "telemetry_namespace", "provides_model_providers", "legacy_config_key", "requires_hermes", "python_runtime", "provides_locales", "requires_auth", "oauth", "config_keys",
 }
 VALID_KINDS = {"standalone", "backend", "exclusive", "platform", "model-provider"}
 # `hermes_cli/plugin_capabilities.py::_CAPABILITY_ROWS` — unknown ids are dropped, so a typo is a
@@ -134,7 +134,7 @@ def check_manifest(plugin: Path) -> dict:
     if not isinstance(data.get("version"), str):
         errors.append("version must be a quoted string")
     if not (plugin / "__init__.py").is_file() and not (plugin / "desktop" / "plugin.js").is_file():
-        errors.append("nothing loadable: add __init__.py with register(ctx)")
+        errors.append("nothing loadable: add __init__.py exporting plugin = Plugin()")
     tools = data.get("provides_tools") or []
     if len(tools) != len(set(tools)):
         errors.append("provides_tools has duplicates")
@@ -151,8 +151,7 @@ def check_manifest(plugin: Path) -> dict:
     if unknown:
         warnings.append(
             f"unknown manifest field(s) ignored by Hermes: {', '.join(unknown)}"
-            + (" — provides_middleware belongs in the catalog capabilities block"
-               if "provides_middleware" in unknown else ""))
+        )
     kind = data.get("kind")
     if kind is not None and kind not in VALID_KINDS:
         errors.append(f"kind {kind!r} must be one of {sorted(VALID_KINDS)}")
@@ -623,7 +622,7 @@ def _assign_env(stmt, env: dict) -> None:
 def _is_register_tool_call(node: ast.Call) -> bool:
     name = _dotted(node.func)
     tail = name.split(".")[-1]
-    return tail in {"register_tool", "_register_tool_compat"} or name.endswith("register_tool")
+    return tail in {"register_tool", "_register_tool_compat", "add_tool"} or name.endswith("register_tool")
 
 
 def _extract_from_call(node: ast.Call, env: dict) -> tuple[str | None, object]:
@@ -723,6 +722,14 @@ def measure_schemas_static(plugin: Path) -> dict:
                 for item in stmt.body:
                     if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
                         _walk_stmts(item.body, env, calls)
+        for node, name, schema in _sdk_decorated_tools(tree, env):
+            found_calls += 1
+            if schema is _UNKNOWN:
+                schemas[name] = {"name": name, "parameters": {}}
+                warnings.append(f"{rel}:{node.lineno}: could not statically resolve SDK schema for {name}")
+            else:
+                resolved += 1
+                schemas[name] = schema
         for node, call_env in calls:
             found_calls += 1
             name, schema = _extract_from_call(node, call_env)
@@ -759,6 +766,68 @@ def measure_schemas_static(plugin: Path) -> dict:
         "resolved": resolved,
         "calls": found_calls,
     }
+
+
+def _sdk_decorated_tools(tree, env):
+    """Collect Hermes SDK decorated tools without executing plugin code."""
+    sdk = False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and (node.module or "").split(".")[0] == "hermes_sdk":
+            sdk = True
+        elif isinstance(node, ast.Import) and any(a.name.split(".")[0] == "hermes_sdk" for a in node.names):
+            sdk = True
+    if not sdk:
+        return []
+    found = []
+    primitive = {"str": "string", "int": "integer", "float": "number",
+                 "bool": "boolean", "list": "array", "dict": "object"}
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        is_tool = False
+        described = None
+        for dec in node.decorator_list:
+            target = dec.func if isinstance(dec, ast.Call) else dec
+            dotted = _dotted(target)
+            if dotted.endswith(".tool"):
+                is_tool = True
+            if isinstance(dec, ast.Call) and dotted.split(".")[-1] == "describe" and len(dec.args) >= 2:
+                described = dec
+        if not is_tool:
+            continue
+        if described is not None:
+            # Dynamic declarations are collected from their add_tool(...) calls.
+            if any(isinstance(parent, (ast.FunctionDef, ast.AsyncFunctionDef)) and parent is not node
+                   and node in ast.walk(parent) for parent in tree.body):
+                continue
+            name = _eval_node(described.args[0], env)
+            schema = _eval_node(described.args[1], env)
+            found.append((node, name if isinstance(name, str) else node.name,
+                          schema if isinstance(schema, dict) else _UNKNOWN))
+            continue
+        props, required = {}, []
+        args = node.args.posonlyargs + node.args.args
+        defaults = [None] * (len(args) - len(node.args.defaults)) + list(node.args.defaults)
+        supported = True
+        for arg, default in list(zip(args, defaults)) + list(zip(node.args.kwonlyargs, node.args.kw_defaults)):
+            ann = ast.unparse(arg.annotation) if arg.annotation is not None else ""
+            if ann.split(".")[-1] == "ToolCall":
+                continue
+            if ann not in primitive:
+                supported = False
+                break
+            prop = {"type": primitive[ann]}
+            if default is None:
+                required.append(arg.arg)
+            else:
+                value = _eval_node(default, env)
+                if value is not _UNKNOWN:
+                    prop["default"] = value
+            props[arg.arg] = prop
+        schema = {"name": node.name, "description": ast.get_docstring(node) or "",
+                  "parameters": {"type": "object", "properties": props, "required": required}} if supported else _UNKNOWN
+        found.append((node, node.name, schema))
+    return found
 
 
 class _FakeCtx:
@@ -798,7 +867,14 @@ def measure_schemas(plugin: Path) -> dict:
     ctx = _FakeCtx()
     try:
         spec.loader.exec_module(mod)
-        mod.register(ctx)
+        sdk_plugin = getattr(mod, "plugin", None)
+        if not callable(getattr(mod, "register", None)) and sdk_plugin is not None and hasattr(sdk_plugin, "declarations"):
+            for item in sdk_plugin.tools:
+                ctx.tools[item.name] = {"name": item.name, **item.schema}
+            ctx.hooks = list(sdk_plugin.declarations().get("provides_hooks") or [])
+            ctx.skills = [item.name for item in sdk_plugin.extensions if hasattr(item, "path")]
+        else:
+            mod.register(ctx)
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "errors": [f"register(ctx) raised {type(exc).__name__}: {exc}"],
                 "fix": "A register() exception leaves the plugin with 0 tools in Hermes."}
@@ -996,6 +1072,32 @@ def check(path: str, catalog_entry: str = "", tokens: bool = True, *, execute: b
     if not plugin.is_dir():
         return _err("not_dir", f"{plugin} is not a directory", "Pass the plugin directory.")
     out: dict[str, Any] = {"manifest": check_manifest(plugin), "security": check_security(plugin)}
+
+    entrypoint = plugin / "__init__.py"
+    if entrypoint.is_file() and "warnings" in out["manifest"]:
+        try:
+            entry_tree = ast.parse(entrypoint.read_text(encoding="utf-8"))
+        except (SyntaxError, UnicodeDecodeError):
+            entry_tree = None
+        if entry_tree is not None:
+            uses_sdk = any(
+                (isinstance(n, ast.ImportFrom) and (n.module or "").split(".")[0] == "hermes_sdk")
+                or (isinstance(n, ast.Import) and any(a.name.split(".")[0] == "hermes_sdk" for a in n.names))
+                for n in ast.walk(entry_tree)
+            )
+            legacy = any(isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == "register"
+                         for n in entry_tree.body)
+            if legacy:
+                out["manifest"]["warnings"].append(
+                    "legacy register(ctx) is present and takes precedence over SDK declarations; "
+                    "migrate to hermes_sdk before the January 31, 2027 catalog deadline"
+                )
+            elif uses_sdk:
+                manifest_data, _ = _strict_yaml(plugin / "plugin.yaml")
+                floor = re.fullmatch(r">=\s*(\d+)\.(\d+)(?:\.(\d+))?",
+                                    str((manifest_data or {}).get("requires_hermes") or ""))
+                if not floor or tuple(int(v or 0) for v in floor.groups()) < (1, 1, 0):
+                    out["manifest"]["warnings"].append('SDK plugins require requires_hermes: ">=1.1.0"')
 
     core = check_core_override(plugin)
     if not core["ok"]:

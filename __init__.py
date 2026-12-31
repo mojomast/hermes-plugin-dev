@@ -5,12 +5,27 @@ Registers the bundled hermes-plugin-development skill and two lean, offline tool
 from __future__ import annotations
 
 import importlib.util
-import inspect
 import json
 import sys
 from pathlib import Path
 
+from hermes_sdk import CliArgument, CliContext, CliResult, Plugin, ToolCall
+
 _HERE = Path(__file__).resolve().parent
+import importlib.util as _util
+
+if __package__ and "__path__" in globals():
+    from . import hermes_adapter as _sdk
+else:
+    _adapter_spec = _util.spec_from_file_location(
+        "_hermes_adapter_" + str(abs(hash(str(Path(__file__).resolve().parent)))),
+        Path(__file__).resolve().parent / "hermes_adapter.py",
+    )
+    _sdk = _util.module_from_spec(_adapter_spec)
+    import sys as _sys
+    _sys.modules[_adapter_spec.name] = _sdk
+    _adapter_spec.loader.exec_module(_sdk)
+
 TOOLSET = "hermes-plugin-dev"
 
 SCAFFOLD_SCHEMA = {
@@ -75,36 +90,36 @@ def _check(args: dict | None = None, **_kw) -> str:
     return json.dumps(_core().check(str(a.get("path") or ""), str(a.get("catalog_entry") or ""), execute=False))
 
 
-def _register_tool_compat(register, **kwargs) -> None:
-    try:
-        params = inspect.signature(register).parameters
-    except (TypeError, ValueError):
-        params = {}
-    if params and not any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
-        kwargs = {k: v for k, v in kwargs.items() if k in params}
-    register(**kwargs)
+plugin = Plugin()
+_sdk.register_skills(plugin, _HERE)
 
 
-def register(ctx) -> None:
-    skills = _HERE / "skills"
-    if skills.is_dir() and hasattr(ctx, "register_skill"):
-        for child in sorted(p for p in skills.iterdir() if p.is_dir()):
-            if (child / "SKILL.md").is_file():
-                ctx.register_skill(child.name, child / "SKILL.md")
-    for schema, handler in ((SCAFFOLD_SCHEMA, _scaffold), (CHECK_SCHEMA, _check)):
-        _register_tool_compat(ctx.register_tool, name=schema["name"], toolset=TOOLSET,
-                              schema=schema, handler=handler, description=schema["description"], emoji="🛠️")
-    if hasattr(ctx, "register_cli_command"):
-        cli = _cli()
-        ctx.register_cli_command(
-            name="hpd",
-            help="Lint a Hermes plugin (static by default; --execute imports register())",
-            setup_fn=cli.setup,
-            handler_fn=cli.handler,
-            description=(
-                "User-run lint for a plugin directory. Default is a static AST pass "
-                "that never imports the target. `hermes hpd check <dir> --execute` "
-                "imports register() with a fake host, like `hermes plugins doctor`. "
-                "Only use --execute on code you trust."
-            ),
+@plugin.tool(toolset=TOOLSET, summary=SCAFFOLD_SCHEMA["description"], emoji="🛠️")
+@_sdk.describe("hpd_scaffold", SCAFFOLD_SCHEMA, forward_unknown=True)
+def hpd_scaffold(ctx: ToolCall, params) -> str:
+    return _sdk.call_handler(_scaffold, ctx, params)
+
+
+@plugin.tool(toolset=TOOLSET, summary=CHECK_SCHEMA["description"], emoji="🛠️")
+@_sdk.describe("hpd_check", CHECK_SCHEMA, forward_unknown=True)
+def hpd_check(ctx: ToolCall, params) -> str:
+    return _sdk.call_handler(_check, ctx, params)
+
+
+@plugin.cli_command(
+    "hpd check",
+    "Lint a Hermes plugin (static by default; --execute imports the plugin)",
+    arguments=(
+        CliArgument("path", help="Plugin directory"),
+        CliArgument("--catalog", default="", help="Optional catalog YAML path"),
+        CliArgument("--execute", flag=True, help="Also import the trusted plugin to inspect its declarations"),
+    ),
+)
+def hpd_cli(ctx: CliContext, args) -> CliResult:
+    with _sdk.bind(ctx.services):
+        result = _core().check(
+            str(args.get("path") or ""),
+            str(args.get("catalog") or ""),
+            execute=bool(args.get("execute", False)),
         )
+    return CliResult(json.dumps(result, indent=2, default=str), 0 if result.get("ok") else 1)

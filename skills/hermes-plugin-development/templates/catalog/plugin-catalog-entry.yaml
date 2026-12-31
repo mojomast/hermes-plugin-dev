@@ -10,7 +10,7 @@ description: >-
 maintainer: your-github-login
 tier: community                    # contributors always use community
 category: tools                    # desktop|memory|platform|web|tools|voice|automation|models|general
-requires_hermes: ">=0.21.6"        # SemVer floor; also declare in plugin.yaml
+requires_hermes: ">=1.1.0"
 version: "0.1.0"                   # quoted label for the sha; bump with the sha
 docs_url: https://github.com/your-github-login/hello-hermes#readme
 readme: true
@@ -20,7 +20,7 @@ platforms: []
 # screenshots:
 #   - https://raw.githubusercontent.com/your-github-login/hello-hermes/<sha>/docs/screenshots/1.png
 known_issues: []
-capabilities:                      # must match what register() does at the pinned sha
+capabilities:                      # must match the exported SDK plugin declares at the pinned sha
   provides_tools: [hello_hermes]
   provides_hooks: []
   provides_middleware: []

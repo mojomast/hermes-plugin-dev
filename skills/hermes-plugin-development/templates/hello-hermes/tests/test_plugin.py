@@ -1,4 +1,4 @@
-"""Runs without Hermes installed: a fake ctx records registrations."""
+"""Runs the plugin offline with the Hermes SDK test host."""
 from __future__ import annotations
 
 import importlib.util
@@ -9,24 +9,6 @@ from pathlib import Path
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
-
-
-class FakeCtx:
-    def __init__(self):
-        self.tools, self.skills, self.hooks = {}, {}, {}
-
-    # Mirrors the host signature (hermes_cli/plugins_context.py) closely enough for tests.
-    def register_tool(self, name, toolset, schema, handler, check_fn=None, requires_env=None,
-                      is_async=False, description="", emoji="", override=False):
-        assert name not in self.tools, f"duplicate tool {name}"
-        self.tools[name] = {"toolset": toolset, "schema": schema, "handler": handler}
-
-    def register_skill(self, name, path, description="", frontmatter=None):
-        assert Path(path).is_file()
-        self.skills[name] = Path(path)
-
-    def register_hook(self, hook_name, callback, *, hold_stream=False):
-        self.hooks[hook_name] = callback
 
 
 def _load_plugin():
@@ -42,25 +24,26 @@ def _manifest():
 
 
 def test_registered_tools_match_manifest():
-    ctx = FakeCtx()
-    _load_plugin().register(ctx)
-    assert sorted(ctx.tools) == sorted(_manifest()["provides_tools"])
-    assert sorted(ctx.hooks) == sorted(_manifest().get("provides_hooks") or [])
-    assert "hello-hermes" in ctx.skills
+    module = _load_plugin()
+    assert not hasattr(module, "register")
+    declared = module.plugin.declarations()
+    assert sorted(declared["provides_tools"]) == sorted(_manifest()["provides_tools"])
+    assert sorted(declared["provides_hooks"]) == sorted(_manifest().get("provides_hooks") or [])
+    assert "hello-hermes" in [item.name for item in module.plugin.extensions]
 
 
 def test_handler_ops():
-    ctx = FakeCtx()
-    _load_plugin().register(ctx)
-    raw = ctx.tools["hello_hermes"]["handler"]
-    def h(args):
-        result = raw(args)
-        assert isinstance(result, str)
-        return json.loads(result)
-    assert h({"op": "greet", "name": "Ada"}) == {"ok": True, "message": "Hello, Ada!"}
-    assert h({"op": "status"})["ok"] is True
-    bad = h({"op": "nope"})
-    assert bad["ok"] is False and bad["fix"]
+    from hermes_sdk.testing import TestHost
+
+    with TestHost(_load_plugin().plugin) as host:
+        def h(args):
+            result = host.call_tool("hello_hermes", args)
+            assert isinstance(result, str)
+            return json.loads(result)
+        assert h({"op": "greet", "name": "Ada"}) == {"ok": True, "message": "Hello, Ada!"}
+        assert h({"op": "status"})["ok"] is True
+        bad = h({"op": "nope"})
+        assert bad["ok"] is False and bad["fix"]
 
 
 def test_manifest_has_no_duplicate_keys():
